@@ -62,6 +62,10 @@ namespace Desktop_Fences
             get => _jsonFilePath;
             set => _jsonFilePath = value;
         }
+
+        public static double MinimumFenceWidth => MinFenceWidth;
+        public static double MinimumFenceHeight => MinFenceHeight;
+        public static double RolledFenceHeightValue => RolledFenceHeight;
         #endregion
 
         #region Initialization - Used by: FenceManager startup
@@ -716,6 +720,7 @@ namespace Desktop_Fences
         private static bool IsTransientIoException(IOException ioEx)
         {
             int code = ioEx.HResult & 0xFFFF;
+            // ERROR_SHARING_VIOLATION=32, ERROR_LOCK_VIOLATION=33, ERROR_USER_MAPPED_FILE=1224
             return code == 32 || code == 33 || code == 1224;
         }
         #endregion
