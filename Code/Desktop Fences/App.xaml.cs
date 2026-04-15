@@ -149,6 +149,15 @@ namespace Desktop_Fences
             InterCore.Cleanup();
             try
             {
+                FenceDataManager.FlushPendingSaves();
+            }
+            catch (Exception ex)
+            {
+                LogManager.Log(LogManager.LogLevel.Error, LogManager.LogCategory.Settings,
+                    $"Failed to flush pending fence saves during exit: {ex.Message}");
+            }
+            try
+            {
                 GlobalHotkeyManager.StopMonitoring();
             }
             catch { }

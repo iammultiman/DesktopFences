@@ -2239,6 +2239,10 @@ namespace Desktop_Fences
                     {
                         // Update other properties as provided
                         fenceDict[propertyName] = value;
+                        if (propertyName == "IsRolled")
+                        {
+                            fenceDict["IsCollapsed"] = value?.ToLower() == "true";
+                        }
                     }
 
                     // Update the fence in FenceDataManager.FenceData
@@ -2269,7 +2273,26 @@ namespace Desktop_Fences
                         else if (propertyName == "IsRolled")
                         {
                             bool isRolled = value?.ToLower() == "true";
-                            double targetHeight = isRolled ? 28 : Convert.ToDouble(actualFence.UnrolledHeight?.ToString() ?? "130"); //rolled height
+                            double expandedHeight = Math.Max(FenceDataManager.MinimumFenceHeight, Convert.ToDouble(
+                                (fenceDict.ContainsKey("ExpandedHeight") ? fenceDict["ExpandedHeight"] :
+                                fenceDict.ContainsKey("UnrolledHeight") ? fenceDict["UnrolledHeight"] : 130)?.ToString() ?? "130"));
+                            double expandedWidth = Math.Max(FenceDataManager.MinimumFenceWidth, Convert.ToDouble(
+                                (fenceDict.ContainsKey("ExpandedWidth") ? fenceDict["ExpandedWidth"] :
+                                fenceDict.ContainsKey("Width") ? fenceDict["Width"] : 230)?.ToString() ?? "230"));
+
+                            fenceDict["IsCollapsed"] = isRolled;
+                            if (!isRolled)
+                            {
+                                fenceDict["ExpandedHeight"] = expandedHeight;
+                                fenceDict["ExpandedWidth"] = expandedWidth;
+                                fenceDict["UnrolledHeight"] = expandedHeight;
+                                fenceDict["Width"] = expandedWidth;
+                                FenceDataManager.FenceData[index] = JObject.FromObject(fenceDict);
+                                win.Width = expandedWidth;
+                                FenceDataManager.RequestSaveFenceData();
+                            }
+
+                            double targetHeight = isRolled ? FenceDataManager.RolledFenceHeightValue : expandedHeight; //rolled height
                             var heightAnimation = new DoubleAnimation(win.Height, targetHeight, TimeSpan.FromSeconds(0.3))
                             {
                                 EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseInOut }
@@ -2293,6 +2316,10 @@ namespace Desktop_Fences
                                         }
                                     }
                                 }
+                            }
+                            if (!isRolled)
+                            {
+                                ForceFenceContentRelayout(win);
                             }
                             LogManager.Log(LogManager.LogLevel.Info, LogManager.LogCategory.FenceUpdate, $"Set height to {targetHeight} for fence '{actualFence.Title}' (IsRolled={isRolled})");
                         }
@@ -3931,6 +3958,53 @@ namespace Desktop_Fences
 
         private static void TabButton_MouseLeave(object sender, RoutedEventArgs e) { }
 
+        private static void ForceFenceContentRelayout(NonActivatingWindow win)
+        {
+            if (win == null)
+                return;
+
+            win.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    var border = win.Content as Border;
+                    var dockPanel = border?.Child as DockPanel;
+                    if (dockPanel == null)
+                        return;
+
+                    var noteTextBox = dockPanel.Children.OfType<TextBox>().FirstOrDefault();
+                    if (noteTextBox != null)
+                    {
+                        noteTextBox.Visibility = Visibility.Visible;
+                        noteTextBox.InvalidateMeasure();
+                        noteTextBox.InvalidateArrange();
+                        noteTextBox.UpdateLayout();
+                    }
+
+                    var scrollViewer = dockPanel.Children.OfType<ScrollViewer>().FirstOrDefault();
+                    var wrapPanel = scrollViewer?.Content as WrapPanel;
+                    if (wrapPanel != null)
+                    {
+                        wrapPanel.InvalidateMeasure();
+                        wrapPanel.InvalidateArrange();
+                        wrapPanel.UpdateLayout();
+                    }
+
+                    dockPanel.InvalidateMeasure();
+                    dockPanel.InvalidateArrange();
+                    dockPanel.UpdateLayout();
+                    win.InvalidateMeasure();
+                    win.InvalidateArrange();
+                    win.UpdateLayout();
+                }
+                catch (Exception ex)
+                {
+                    LogManager.Log(LogManager.LogLevel.Warn, LogManager.LogCategory.FenceUpdate,
+                        $"Failed to re-layout fence '{win.Title}': {ex.Message}");
+                }
+            }), System.Windows.Threading.DispatcherPriority.Background);
+        }
+
         private static void MigrateLegacyJson()
         {
             try
@@ -4010,10 +4084,61 @@ namespace Desktop_Fences
                     // Visuals
                     if (!fenceDict.ContainsKey("IsLocked")) { fenceDict["IsLocked"] = "false"; jsonModified = true; }
                     if (!fenceDict.ContainsKey("IsRolled")) { fenceDict["IsRolled"] = "false"; jsonModified = true; }
+                    bool isRolled = fenceDict["IsRolled"]?.ToString()?.ToLower() == "true";
+                    if (!fenceDict.ContainsKey("IsCollapsed")) { fenceDict["IsCollapsed"] = isRolled; jsonModified = true; }
                     if (!fenceDict.ContainsKey("UnrolledHeight"))
                     {
                         double height = fenceDict.ContainsKey("Height") ? Convert.ToDouble(fenceDict["Height"]) : 130;
                         fenceDict["UnrolledHeight"] = height;
+                        jsonModified = true;
+                    }
+                    if (!fenceDict.ContainsKey("ExpandedWidth"))
+                    {
+                        double width = fenceDict.ContainsKey("Width") ? Convert.ToDouble(fenceDict["Width"]) : 230;
+                        fenceDict["ExpandedWidth"] = Math.Max(180, width);
+                        jsonModified = true;
+                    }
+                    if (!fenceDict.ContainsKey("ExpandedHeight"))
+                    {
+                        double expanded = fenceDict.ContainsKey("UnrolledHeight") ? Convert.ToDouble(fenceDict["UnrolledHeight"]) :
+                            (fenceDict.ContainsKey("Height") ? Convert.ToDouble(fenceDict["Height"]) : 130);
+                        fenceDict["ExpandedHeight"] = Math.Max(80, expanded);
+                        jsonModified = true;
+                    }
+
+                    double fixedWidth = Math.Max(180, fenceDict.ContainsKey("Width") ? Convert.ToDouble(fenceDict["Width"]) : 230);
+                    double fixedExpandedWidth = Math.Max(180, fenceDict.ContainsKey("ExpandedWidth") ? Convert.ToDouble(fenceDict["ExpandedWidth"]) : fixedWidth);
+                    double fixedExpandedHeight = Math.Max(80, fenceDict.ContainsKey("ExpandedHeight") ? Convert.ToDouble(fenceDict["ExpandedHeight"]) : 130);
+                    double fixedHeight = isRolled ? 28 : Math.Max(80, fenceDict.ContainsKey("Height") ? Convert.ToDouble(fenceDict["Height"]) : fixedExpandedHeight);
+
+                    if (!double.TryParse(fenceDict["Width"]?.ToString(), out double currentWidth) || Math.Abs(currentWidth - fixedWidth) > 0.1)
+                    {
+                        fenceDict["Width"] = fixedWidth;
+                        jsonModified = true;
+                    }
+                    if (!double.TryParse(fenceDict["Height"]?.ToString(), out double currentHeight) || Math.Abs(currentHeight - fixedHeight) > 0.1)
+                    {
+                        fenceDict["Height"] = fixedHeight;
+                        jsonModified = true;
+                    }
+                    if (!double.TryParse(fenceDict["ExpandedWidth"]?.ToString(), out double currentExpandedWidth) || Math.Abs(currentExpandedWidth - fixedExpandedWidth) > 0.1)
+                    {
+                        fenceDict["ExpandedWidth"] = fixedExpandedWidth;
+                        jsonModified = true;
+                    }
+                    if (!double.TryParse(fenceDict["ExpandedHeight"]?.ToString(), out double currentExpandedHeight) || Math.Abs(currentExpandedHeight - fixedExpandedHeight) > 0.1)
+                    {
+                        fenceDict["ExpandedHeight"] = fixedExpandedHeight;
+                        jsonModified = true;
+                    }
+                    if (!double.TryParse(fenceDict["UnrolledHeight"]?.ToString(), out double currentUnrolled) || Math.Abs(currentUnrolled - fixedExpandedHeight) > 0.1)
+                    {
+                        fenceDict["UnrolledHeight"] = fixedExpandedHeight;
+                        jsonModified = true;
+                    }
+                    if ((fenceDict["IsCollapsed"] is bool collapsedValue ? collapsedValue : fenceDict["IsCollapsed"]?.ToString()?.ToLower() == "true") != isRolled)
+                    {
+                        fenceDict["IsCollapsed"] = isRolled;
                         jsonModified = true;
                     }
 
@@ -4366,7 +4491,7 @@ namespace Desktop_Fences
         {
             try
             {
-                string jsonContent = System.IO.File.ReadAllText(FenceDataManager.JsonFilePath);
+                string jsonContent = FenceDataManager.ReadJsonWithRetry(FenceDataManager.JsonFilePath);
 
                 // Check if the file is empty or contains only whitespace
                 if (string.IsNullOrWhiteSpace(jsonContent))
@@ -4891,6 +5016,13 @@ namespace Desktop_Fences
                 // We'll add the TextBox reference after the window is created
                 // For now, just mark that this will need Note menu items
             }
+            IDictionary<string, object> createFenceDict = fence as IDictionary<string, object> ?? ((JObject)fence).ToObject<IDictionary<string, object>>();
+            double windowWidth = Math.Max(FenceDataManager.MinimumFenceWidth, Convert.ToDouble(
+                (createFenceDict.ContainsKey("ExpandedWidth") ? createFenceDict["ExpandedWidth"] :
+                 createFenceDict.ContainsKey("Width") ? createFenceDict["Width"] : 230)?.ToString() ?? "230"));
+            double windowHeight = Math.Max(FenceDataManager.MinimumFenceHeight, Convert.ToDouble(
+                (createFenceDict.ContainsKey("ExpandedHeight") ? createFenceDict["ExpandedHeight"] :
+                 createFenceDict.ContainsKey("Height") ? createFenceDict["Height"] : 130)?.ToString() ?? "130"));
             NonActivatingWindow win = new NonActivatingWindow
             {
                 ContextMenu = CnMnFenceManager,
@@ -4903,10 +5035,12 @@ namespace Desktop_Fences
                 Content = cborder,
                 ResizeMode = fence.IsLocked?.ToString().ToLower() == "true" ? ResizeMode.NoResize : ResizeMode.CanResizeWithGrip,
                 // ResizeMode = ResizeMode.CanResizeWithGrip,
-                Width = (double)fence.Width,
-                Height = (double)fence.Height,
+                Width = windowWidth,
+                Height = windowHeight,
                 Top = (double)fence.Y,
                 Left = (double)fence.X,
+                MinWidth = FenceDataManager.MinimumFenceWidth,
+                MinHeight = FenceDataManager.MinimumFenceHeight,
                 Tag = fence.Id?.ToString() ?? Guid.NewGuid().ToString() // Ensure ID exists
             };
             // Add Note fence specific context menu items after window creation
@@ -5116,32 +5250,22 @@ namespace Desktop_Fences
                 LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation, $"Applied lock state for fence '{fence.Title}' on load: IsLocked={fence.IsLocked?.ToString().ToLower()}");
                 // Apply IsRolled state
                 bool isRolled = fence.IsRolled?.ToString().ToLower() == "true";
+                IDictionary<string, object> loadFenceDict = fence as IDictionary<string, object> ?? ((JObject)fence).ToObject<IDictionary<string, object>>();
+                bool isCollapsed = loadFenceDict.ContainsKey("IsCollapsed")
+                    ? (loadFenceDict["IsCollapsed"] is bool collapsed ? collapsed :
+                       loadFenceDict["IsCollapsed"]?.ToString().ToLower() == "true")
+                    : isRolled;
                 double targetHeight = 28; // Default for rolled-up state  //rolled height
-                if (!isRolled)
+                if (!isRolled && !isCollapsed)
                 {
-                    double unrolledHeight = (double)fence.Height; // Default to fence.Height
-                    if (fence.UnrolledHeight != null)
-                    {
-                        if (double.TryParse(fence.UnrolledHeight.ToString(), out double parsedHeight))
-                        {
-                            if (parsedHeight > 0)
-                            {
-                                unrolledHeight = parsedHeight;
-                            }
-                            else
-                            {
-                                LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation, $"UnrolledHeight {parsedHeight} is invalid (non-positive) for fence '{fence.Title}', using Height={unrolledHeight}");
-                            }
-                        }
-                        else
-                        {
-                            LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation, $"Failed to parse UnrolledHeight '{fence.UnrolledHeight}' for fence '{fence.Title}', using Height={unrolledHeight}");
-                        }
-                    }
-                    else
-                    {
-                        LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation, $"UnrolledHeight is null for fence '{fence.Title}', using Height={unrolledHeight}");
-                    }
+                    double unrolledHeight = Math.Max(FenceDataManager.MinimumFenceHeight, Convert.ToDouble(
+                        (loadFenceDict.ContainsKey("ExpandedHeight") ? loadFenceDict["ExpandedHeight"] :
+                         loadFenceDict.ContainsKey("UnrolledHeight") ? loadFenceDict["UnrolledHeight"] :
+                         loadFenceDict.ContainsKey("Height") ? loadFenceDict["Height"] : 130)?.ToString() ?? "130"));
+                    double expandedWidth = Math.Max(FenceDataManager.MinimumFenceWidth, Convert.ToDouble(
+                        (loadFenceDict.ContainsKey("ExpandedWidth") ? loadFenceDict["ExpandedWidth"] :
+                         loadFenceDict.ContainsKey("Width") ? loadFenceDict["Width"] : 230)?.ToString() ?? "230"));
+                    win.Width = expandedWidth;
                     targetHeight = unrolledHeight;
                     LogManager.Log(LogManager.LogLevel.Info, LogManager.LogCategory.FenceCreation, $"Applied rolled-down state for fence '{fence.Title}' on load: Height={targetHeight}");
                 }
@@ -5163,11 +5287,15 @@ namespace Desktop_Fences
                             var wpcont = scrollViewer.Content as WrapPanel;
                             if (wpcont != null)
                             {
-                                wpcont.Visibility = isRolled ? Visibility.Collapsed : Visibility.Visible;
-                                LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation, $"Set initial WrapPanel visibility to {(isRolled ? "Collapsed" : "Visible")} for fence '{fence.Title}'");
+                                wpcont.Visibility = (isRolled || isCollapsed) ? Visibility.Collapsed : Visibility.Visible;
+                                LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation, $"Set initial WrapPanel visibility to {((isRolled || isCollapsed) ? "Collapsed" : "Visible")} for fence '{fence.Title}'");
                             }
                         }
                     }
+                }
+                if (!isRolled && !isCollapsed)
+                {
+                    ForceFenceContentRelayout(win);
                 }
                 if (isHidden)
                 {
@@ -5213,23 +5341,28 @@ namespace Desktop_Fences
 
                     double newHeight = e.NewSize.Height;
                     double newWidth = e.NewSize.Width;
-                    double oldHeight = Convert.ToDouble(currentFence.Height?.ToString() ?? "0");
                     double oldUnrolledHeight = Convert.ToDouble(currentFence.UnrolledHeight?.ToString() ?? "0");
                     bool isRolled = currentFence.IsRolled?.ToString().ToLower() == "true";
+                    bool isCollapsed = currentFence.IsCollapsed is bool collapsedFlag
+                        ? collapsedFlag
+                        : (currentFence.IsCollapsed?.ToString().ToLower() == "true");
 
                     // Update Width and Height with the actual new values
-                    currentFence.Width = newWidth;
-                    currentFence.Height = newHeight;
+                    currentFence.Width = Math.Max(FenceDataManager.MinimumFenceWidth, newWidth);
+                    currentFence.Height = isRolled || isCollapsed ? FenceDataManager.RolledFenceHeightValue : Math.Max(FenceDataManager.MinimumFenceHeight, newHeight);
 
                     // Handle UnrolledHeight update
                     if (!isRolled)
                     {
 
-                        if (Math.Abs(newHeight - 28) > 5) // Only if height is significantly different from rolled-up height   //rolled height
+                        if (Math.Abs(newHeight - FenceDataManager.RolledFenceHeightValue) > 5) // Only if height is significantly different from rolled-up height   //rolled height
                         {
                             double heightDifference = Math.Abs(newHeight - oldUnrolledHeight);
                             // DebugLog("LOGIC", fenceId, $"Height difference from old UnrolledHeight: {heightDifference:F1}");
-                            currentFence.UnrolledHeight = newHeight;
+                            currentFence.UnrolledHeight = Math.Max(FenceDataManager.MinimumFenceHeight, newHeight);
+                            currentFence.ExpandedHeight = Math.Max(FenceDataManager.MinimumFenceHeight, newHeight);
+                            currentFence.ExpandedWidth = Math.Max(FenceDataManager.MinimumFenceWidth, newWidth);
+                            currentFence.IsCollapsed = false;
                             // DebugLog("UPDATE", fenceId, $"UPDATED UnrolledHeight from {oldUnrolledHeight:F1} to {newHeight:F1}");
                         }
                         else
@@ -5243,7 +5376,7 @@ namespace Desktop_Fences
                     }
                     // Save to JSON
                  //   MessageBox.Show("Debug: SizeChanged handler called. Saving fence data.");
-                    FenceDataManager.SaveFenceData();
+                    FenceDataManager.RequestSaveFenceData();
                     var verifyFence = FenceDataManager.FenceData.FirstOrDefault(f => f.Id?.ToString() == fenceId);
                     double verifyHeight = Convert.ToDouble(verifyFence.Height?.ToString() ?? "0");
                     double verifyUnrolled = Convert.ToDouble(verifyFence.UnrolledHeight?.ToString() ?? "0");
@@ -5897,7 +6030,7 @@ namespace Desktop_Fences
                     titletb.Visibility = Visibility.Collapsed;
                     titlelabel.Visibility = Visibility.Visible;
 
-                    FenceDataManager.SaveFenceData();
+                    FenceDataManager.RequestSaveFenceData();
 
                     win.ShowActivated = false;
                     Keyboard.ClearFocus(); // Drop focus
@@ -6274,21 +6407,25 @@ namespace Desktop_Fences
                         _fencesInTransition.Add(fenceId);
                         // DebugLog("TRANSITION", fenceId, "Added to transition state");
                         // FINAL FIX: Use fence data height which is always accurate from SizeChanged handler
-                        double currentHeight = fenceHeight;
+                        double currentHeight = Math.Max(FenceDataManager.MinimumFenceHeight, fenceHeight);
+                        double currentWidth = Math.Max(FenceDataManager.MinimumFenceWidth, Convert.ToDouble(currentFence.Width?.ToString() ?? win.Width.ToString()));
                         // DebugLog("ROLLUP_HEIGHT_SOURCE", fenceId, $"Using fence.Height:{fenceHeight:F1} (win.Height was stale:{win.Height:F1})");
                         // Save current fence height as UnrolledHeight
                         IDictionary<string, object> fenceDict = currentFence as IDictionary<string, object> ?? ((JObject)currentFence).ToObject<IDictionary<string, object>>();
                         fenceDict["UnrolledHeight"] = currentHeight;
+                        fenceDict["ExpandedHeight"] = currentHeight;
+                        fenceDict["ExpandedWidth"] = currentWidth;
+                        fenceDict["IsCollapsed"] = true;
                         fenceDict["IsRolled"] = "true";
                         int fenceIndex = FenceDataManager.FenceData.FindIndex(f => f.Id?.ToString() == fenceId);
                         if (fenceIndex >= 0)
                         {
                             FenceDataManager.FenceData[fenceIndex] = JObject.FromObject(fenceDict);
                         }
-                        FenceDataManager.SaveFenceData();
+                        FenceDataManager.RequestSaveFenceData();
                         // DebugLog("SAVE", fenceId, $"Saved ROLLUP state | UnrolledHeight:{currentHeight:F1} | IsRolled:true");
                         // Roll up animation - starts from current height
-                        double targetHeight = 28;   //rolled height
+                        double targetHeight = FenceDataManager.RolledFenceHeightValue;   //rolled height
                         var heightAnimation = new DoubleAnimation(currentHeight, targetHeight, TimeSpan.FromSeconds(0.3))
                         {
                             EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseInOut }
@@ -6325,18 +6462,29 @@ namespace Desktop_Fences
                     else
                     {
                         // ROLLDOWN: Roll down to UnrolledHeight
-                        double unrolledHeight = Convert.ToDouble(currentFence.UnrolledHeight?.ToString() ?? "130");
+                        IDictionary<string, object> fenceDict = currentFence as IDictionary<string, object> ?? ((JObject)currentFence).ToObject<IDictionary<string, object>>();
+                        double unrolledHeight = Math.Max(FenceDataManager.MinimumFenceHeight,
+                            Convert.ToDouble((fenceDict.ContainsKey("ExpandedHeight") ? fenceDict["ExpandedHeight"] :
+                                             fenceDict.ContainsKey("UnrolledHeight") ? fenceDict["UnrolledHeight"] : 130)?.ToString() ?? "130"));
+                        double expandedWidth = Math.Max(FenceDataManager.MinimumFenceWidth,
+                            Convert.ToDouble((fenceDict.ContainsKey("ExpandedWidth") ? fenceDict["ExpandedWidth"] :
+                                             fenceDict.ContainsKey("Width") ? fenceDict["Width"] : 230)?.ToString() ?? "230"));
                         // // DebugLog("ACTION", fenceId, $"Starting ROLLDOWN to {unrolledHeight:F1}");
                         _fencesInTransition.Add(fenceId);
                         // DebugLog("TRANSITION", fenceId, "Added to transition state");
-                        IDictionary<string, object> fenceDict = currentFence as IDictionary<string, object> ?? ((JObject)currentFence).ToObject<IDictionary<string, object>>();
                         fenceDict["IsRolled"] = "false";
+                        fenceDict["IsCollapsed"] = false;
+                        fenceDict["UnrolledHeight"] = unrolledHeight;
+                        fenceDict["ExpandedHeight"] = unrolledHeight;
+                        fenceDict["ExpandedWidth"] = expandedWidth;
+                        fenceDict["Width"] = expandedWidth;
                         int fenceIndex = FenceDataManager.FenceData.FindIndex(f => f.Id?.ToString() == fenceId);
                         if (fenceIndex >= 0)
                         {
                             FenceDataManager.FenceData[fenceIndex] = JObject.FromObject(fenceDict);
                         }
-                        FenceDataManager.SaveFenceData();
+                        FenceDataManager.RequestSaveFenceData();
+                        win.Width = expandedWidth;
                         // DebugLog("SAVE", fenceId, $"Saved ROLLDOWN state | IsRolled:false | TargetHeight:{unrolledHeight:F1}");
                         var heightAnimation = new DoubleAnimation(win.Height, unrolledHeight, TimeSpan.FromSeconds(0.3))
                         {
@@ -6364,6 +6512,7 @@ namespace Desktop_Fences
                                     }
                                 }
                             }
+                            ForceFenceContentRelayout(win);
                             _fencesInTransition.Remove(fenceId);
                             // DebugLog("TRANSITION", fenceId, "Removed from transition state");
                             // DebugLogFenceState("ROLLDOWN_COMPLETE", fenceId, win);

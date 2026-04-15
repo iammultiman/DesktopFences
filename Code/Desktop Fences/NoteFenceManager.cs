@@ -492,7 +492,7 @@ namespace Desktop_Fences
 
                     fenceDict["NoteContent"] = content;
                     FenceDataManager.FenceData[fenceIndex] = JObject.FromObject(fenceDict);
-                    FenceDataManager.SaveFenceData();
+                    FenceDataManager.RequestSaveFenceData();
 
                     LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceUpdate,
                         $"Auto-saved note content for fence '{fence.Title}' ({content.Length} characters)");
