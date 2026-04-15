@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Windows.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -21,6 +24,20 @@ namespace Desktop_Fences
 
         // JSON file path - moved from FenceManager  
         private static string _jsonFilePath;
+
+        private static readonly object _saveStateLock = new object();
+        private static readonly SemaphoreSlim _saveSemaphore = new SemaphoreSlim(1, 1);
+        private static DispatcherTimer _saveDebounceTimer;
+        private static bool _pendingSaveRequested;
+
+        private const int SaveDebounceMilliseconds = 300;
+        private const int MaxIoRetryAttempts = 5;
+        private static readonly int[] IoRetryBackoffMs = { 50, 100, 200, 400 };
+        private const double DefaultFenceWidth = 230;
+        private const double DefaultFenceHeight = 130;
+        private const double MinFenceWidth = 180;
+        private const double MinFenceHeight = 80;
+        private const double RolledFenceHeight = 28;
         #endregion
 
         #region Public Properties - Data Access
@@ -59,6 +76,7 @@ namespace Desktop_Fences
             {
                 // FIX: Use ProfileManager to get the path relative to the active profile
                 _jsonFilePath = ProfileManager.GetProfileFilePath("fences.json");
+                EnsureSaveDebounceTimer();
 
                 LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.FenceCreation,
                     $"FenceDataManager initialized with path: {_jsonFilePath}");
@@ -127,7 +145,7 @@ namespace Desktop_Fences
         {
             try
             {
-                string jsonContent = File.ReadAllText(_jsonFilePath);
+                string jsonContent = ReadJsonWithRetry(_jsonFilePath);
 
                 // Check if the file is empty or contains only whitespace
                 if (string.IsNullOrWhiteSpace(jsonContent))
@@ -173,8 +191,19 @@ namespace Desktop_Fences
         /// </summary>
         public static void SaveFenceData()
         {
+            _saveSemaphore.Wait();
             try
             {
+                lock (_saveStateLock)
+                {
+                    _pendingSaveRequested = false;
+                }
+
+                if (_fenceData == null)
+                {
+                    _fenceData = new List<dynamic>();
+                }
+
                 var serializedData = new List<JObject>();
 
                 foreach (dynamic fence in _fenceData)
@@ -189,7 +218,7 @@ namespace Desktop_Fences
                 }
 
                 string formattedJson = JsonConvert.SerializeObject(serializedData, Formatting.Indented);
-                File.WriteAllText(_jsonFilePath, formattedJson);
+                WriteJsonAtomicallyWithRetry(formattedJson);
 
                 LogManager.Log(LogManager.LogLevel.Debug, LogManager.LogCategory.Settings,
                     $"Saved fences.json with consistent formatting for {serializedData.Count} fences");
@@ -199,6 +228,40 @@ namespace Desktop_Fences
                 LogManager.Log(LogManager.LogLevel.Error, LogManager.LogCategory.Settings,
                     $"Error saving fence data: {ex.Message}");
                 throw;
+            }
+            finally
+            {
+                _saveSemaphore.Release();
+            }
+        }
+
+        public static void RequestSaveFenceData()
+        {
+            EnsureSaveDebounceTimer();
+
+            lock (_saveStateLock)
+            {
+                _pendingSaveRequested = true;
+            }
+
+            _saveDebounceTimer.Stop();
+            _saveDebounceTimer.Start();
+        }
+
+        public static void FlushPendingSaves()
+        {
+            bool shouldFlush;
+            lock (_saveStateLock)
+            {
+                shouldFlush = _pendingSaveRequested;
+                _pendingSaveRequested = false;
+            }
+
+            _saveDebounceTimer?.Stop();
+
+            if (shouldFlush)
+            {
+                SaveFenceData();
             }
         }
         #endregion
@@ -346,6 +409,30 @@ namespace Desktop_Fences
                 modified = true;
             }
 
+            bool isRolled = ParseLooseBool(fenceDict.ContainsKey("IsRolled") ? fenceDict["IsRolled"] : "false");
+
+            if (!fenceDict.ContainsKey("IsCollapsed"))
+            {
+                fenceDict["IsCollapsed"] = isRolled;
+                modified = true;
+            }
+
+            if (!fenceDict.ContainsKey("ExpandedWidth"))
+            {
+                double currentWidth = ParsePositiveDimension(fenceDict.ContainsKey("Width") ? fenceDict["Width"] : null, DefaultFenceWidth);
+                fenceDict["ExpandedWidth"] = ClampDimension(currentWidth, MinFenceWidth);
+                modified = true;
+            }
+
+            if (!fenceDict.ContainsKey("ExpandedHeight"))
+            {
+                double candidateHeight = ParsePositiveDimension(
+                    fenceDict.ContainsKey("UnrolledHeight") ? fenceDict["UnrolledHeight"] : fenceDict.ContainsKey("Height") ? fenceDict["Height"] : null,
+                    DefaultFenceHeight);
+                fenceDict["ExpandedHeight"] = ClampDimension(candidateHeight, MinFenceHeight);
+                modified = true;
+            }
+
             return modified;
         }
 
@@ -371,15 +458,49 @@ namespace Desktop_Fences
             }
 
             // Ensure Width and Height are valid
-            if (!double.TryParse(fenceDict["Width"]?.ToString(), out double width) || width <= 0)
+            bool isCollapsed = ParseLooseBool(fenceDict.ContainsKey("IsCollapsed") ? fenceDict["IsCollapsed"] :
+                fenceDict.ContainsKey("IsRolled") ? fenceDict["IsRolled"] : "false");
+
+            double width = ParsePositiveDimension(fenceDict.ContainsKey("Width") ? fenceDict["Width"] : null, DefaultFenceWidth);
+            width = ClampDimension(width, MinFenceWidth);
+            if (!double.TryParse(fenceDict["Width"]?.ToString(), out double originalWidth) || Math.Abs(originalWidth - width) > 0.1)
             {
-                fenceDict["Width"] = 230;
+                fenceDict["Width"] = width;
                 modified = true;
             }
 
-            if (!double.TryParse(fenceDict["Height"]?.ToString(), out double height) || height <= 0)
+            double expandedWidth = ParsePositiveDimension(
+                fenceDict.ContainsKey("ExpandedWidth") ? fenceDict["ExpandedWidth"] : fenceDict["Width"],
+                DefaultFenceWidth);
+            expandedWidth = ClampDimension(expandedWidth, MinFenceWidth);
+            if (!double.TryParse(fenceDict["ExpandedWidth"]?.ToString(), out double originalExpandedWidth) || Math.Abs(originalExpandedWidth - expandedWidth) > 0.1)
             {
-                fenceDict["Height"] = 130;
+                fenceDict["ExpandedWidth"] = expandedWidth;
+                modified = true;
+            }
+
+            double expandedHeight = ParsePositiveDimension(
+                fenceDict.ContainsKey("ExpandedHeight") ? fenceDict["ExpandedHeight"] :
+                fenceDict.ContainsKey("UnrolledHeight") ? fenceDict["UnrolledHeight"] : fenceDict["Height"],
+                DefaultFenceHeight);
+            expandedHeight = ClampDimension(expandedHeight, MinFenceHeight);
+            if (!double.TryParse(fenceDict["ExpandedHeight"]?.ToString(), out double originalExpandedHeight) || Math.Abs(originalExpandedHeight - expandedHeight) > 0.1)
+            {
+                fenceDict["ExpandedHeight"] = expandedHeight;
+                modified = true;
+            }
+
+            if (!double.TryParse(fenceDict["UnrolledHeight"]?.ToString(), out double originalUnrolled) || Math.Abs(originalUnrolled - expandedHeight) > 0.1)
+            {
+                fenceDict["UnrolledHeight"] = expandedHeight;
+                modified = true;
+            }
+
+            double height = ParsePositiveDimension(fenceDict.ContainsKey("Height") ? fenceDict["Height"] : null, DefaultFenceHeight);
+            double normalizedHeight = isCollapsed ? RolledFenceHeight : ClampDimension(height, MinFenceHeight);
+            if (!double.TryParse(fenceDict["Height"]?.ToString(), out double originalHeight) || Math.Abs(originalHeight - normalizedHeight) > 0.1)
+            {
+                fenceDict["Height"] = normalizedHeight;
                 modified = true;
             }
 
@@ -416,6 +537,10 @@ namespace Desktop_Fences
 
                 fenceDict["IsRolled"] = isRolled.ToString().ToLower();
             }
+
+            bool isCollapsed = ParseLooseBool(fenceDict.ContainsKey("IsCollapsed") ? fenceDict["IsCollapsed"] :
+                fenceDict.ContainsKey("IsRolled") ? fenceDict["IsRolled"] : "false");
+            fenceDict["IsCollapsed"] = isCollapsed;
         }
 
         /// <summary>
@@ -430,6 +555,9 @@ namespace Desktop_Fences
             fenceDict["IsHidden"] = "false";
             fenceDict["IsRolled"] = "false";
             fenceDict["UnrolledHeight"] = fenceDict["Height"].ToString();
+            fenceDict["IsCollapsed"] = false;
+            fenceDict["ExpandedWidth"] = ClampDimension(ParsePositiveDimension(fenceDict["Width"], DefaultFenceWidth), MinFenceWidth);
+            fenceDict["ExpandedHeight"] = ClampDimension(ParsePositiveDimension(fenceDict["Height"], DefaultFenceHeight), MinFenceHeight);
 
             // Tab defaults
             fenceDict["TabsEnabled"] = "false";
@@ -450,6 +578,167 @@ namespace Desktop_Fences
 
             if (!string.IsNullOrEmpty(customLaunchEffect))
                 fenceDict["CustomLaunchEffect"] = customLaunchEffect;
+        }
+        #endregion
+
+        #region File IO Reliability Helpers
+        private static void EnsureSaveDebounceTimer()
+        {
+            if (_saveDebounceTimer != null)
+                return;
+
+            Dispatcher dispatcher = System.Windows.Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+            _saveDebounceTimer = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(SaveDebounceMilliseconds)
+            };
+
+            _saveDebounceTimer.Tick += (s, e) =>
+            {
+                _saveDebounceTimer.Stop();
+
+                bool shouldSave;
+                lock (_saveStateLock)
+                {
+                    shouldSave = _pendingSaveRequested;
+                    _pendingSaveRequested = false;
+                }
+
+                if (shouldSave)
+                {
+                    SaveFenceData();
+                }
+            };
+        }
+
+        private static void WriteJsonAtomicallyWithRetry(string content)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_jsonFilePath) ?? ".");
+            Exception lastException = null;
+
+            for (int attempt = 1; attempt <= MaxIoRetryAttempts; attempt++)
+            {
+                string tempPath = Path.Combine(Path.GetDirectoryName(_jsonFilePath) ?? ".",
+                    $".{Path.GetFileName(_jsonFilePath)}.{Guid.NewGuid():N}.tmp");
+
+                try
+                {
+                    using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                    {
+                        writer.Write(content);
+                        writer.Flush();
+                        stream.Flush(true);
+                    }
+
+                    if (File.Exists(_jsonFilePath))
+                    {
+                        try
+                        {
+                            File.Replace(tempPath, _jsonFilePath, null, true);
+                        }
+                        catch (PlatformNotSupportedException)
+                        {
+                            File.Move(tempPath, _jsonFilePath, true);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tempPath, _jsonFilePath);
+                    }
+
+                    return;
+                }
+                catch (IOException ioEx) when (IsTransientIoException(ioEx))
+                {
+                    lastException = ioEx;
+
+                    if (attempt == MaxIoRetryAttempts)
+                        break;
+
+                    int delay = GetRetryDelay(attempt);
+                    LogManager.Log(LogManager.LogLevel.Warn, LogManager.LogCategory.Settings,
+                        $"Retrying fences.json save (attempt {attempt}/{MaxIoRetryAttempts}) after IO lock: {ioEx.Message}");
+                    Thread.Sleep(delay);
+                }
+                finally
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath))
+                            File.Delete(tempPath);
+                    }
+                    catch { }
+                }
+            }
+
+            throw new IOException($"Failed to save fences.json after {MaxIoRetryAttempts} attempts", lastException);
+        }
+
+        public static string ReadJsonWithRetry(string filePath)
+        {
+            Exception lastException = null;
+
+            for (int attempt = 1; attempt <= MaxIoRetryAttempts; attempt++)
+            {
+                try
+                {
+                    using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var reader = new StreamReader(stream, Encoding.UTF8, true))
+                    {
+                        return reader.ReadToEnd();
+                    }
+                }
+                catch (IOException ioEx) when (IsTransientIoException(ioEx))
+                {
+                    lastException = ioEx;
+                    if (attempt == MaxIoRetryAttempts)
+                        break;
+
+                    int delay = GetRetryDelay(attempt);
+                    LogManager.Log(LogManager.LogLevel.Warn, LogManager.LogCategory.FenceCreation,
+                        $"Retrying fences.json read (attempt {attempt}/{MaxIoRetryAttempts}) after IO lock: {ioEx.Message}");
+                    Thread.Sleep(delay);
+                }
+            }
+
+            throw new IOException($"Failed to read fences.json after {MaxIoRetryAttempts} attempts", lastException);
+        }
+
+        private static int GetRetryDelay(int attempt)
+        {
+            if (attempt <= 0)
+                return IoRetryBackoffMs[0];
+
+            return IoRetryBackoffMs[Math.Min(attempt - 1, IoRetryBackoffMs.Length - 1)];
+        }
+
+        private static bool IsTransientIoException(IOException ioEx)
+        {
+            int code = ioEx.HResult & 0xFFFF;
+            return code == 32 || code == 33 || code == 1224;
+        }
+        #endregion
+
+        #region Dimension and State Helpers
+        private static bool ParseLooseBool(object value)
+        {
+            if (value is bool b) return b;
+            return string.Equals(value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static double ParsePositiveDimension(object value, double fallback)
+        {
+            if (double.TryParse(value?.ToString(), out double parsed) && parsed > 0)
+                return parsed;
+            return fallback;
+        }
+
+        private static double ClampDimension(double value, double min)
+        {
+            if (value < min)
+                return min;
+            return value;
         }
         #endregion
 

@@ -40,7 +40,7 @@ namespace Desktop_Fences
                         win.Top = newTop;
                         fenceData["X"] = newLeft;
                         fenceData["Y"] = newTop;
-                        FenceDataManager.SaveFenceData();
+                        FenceDataManager.RequestSaveFenceData();
                     }
                 }
                 finally
